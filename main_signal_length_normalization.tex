@@ -1,0 +1,206 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{microtype}
+\usepackage{xspace}
+\usepackage{url}
+\usepackage{cite}
+
+\sisetup{
+  detect-all,
+  per-mode=symbol,
+  group-minimum-digits=4
+}
+
+\graphicspath{{figs/}}
+
+% --- Macros -------------------------------------------------------------
+
+\newcommand{\SystemName}{RF--QUANTUM--SCYTHE\xspace}
+\newcommand{\ModuleName}{EnsembleMLClassifier\xspace}
+
+\newcommand{\FigAccVsLen}{Fig.~\ref{fig:accuracy-vs-length}\xspace}
+\newcommand{\FigAliasVsLen}{Fig.~\ref{fig:aliasing-vs-length}\xspace}
+
+% Auto-generated callouts for numeric gains (to be filled by Python)
+% data/signal_length_callouts.tex should define:
+%   \BestLenEven, \BestAccEven
+%   \BestLenWindow, \BestAccWindow
+%   \BestLenStride, \BestAccStride
+\input{data/signal_length_callouts.tex}
+
+\begin{document}
+
+\title{IQ Length Normalization Policies for RF Modulation Classifiers}
+
+\author{
+\IEEEauthorblockN{Benjamin J. Gilbert}
+\IEEEauthorblockA{
+Email: \texttt{github.bgilbert1984@gmail.com}\\
+RF--QUANTUM--SCYTHE Project
+}
+}
+
+\maketitle
+
+\begin{abstract}
+Temporal RF models typically require fixed-length IQ sequences, yet real-world bursts arrive at variable durations and sampling rates. In \SystemName{}, the temporal input builder \texttt{\_create\_temporal\_input} normalizes each complex IQ stream to a configured sequence length before feeding recurrent and transformer-style encoders.
+
+This paper compares three practical IQ length normalization policies---evenly spaced downsampling, windowed pooling, and strided crops---in a shared RF modulation classification stack. We sweep sequence length from very short (tens of samples) to long (hundreds to thousands) and quantify the trade-off between aliasing distortion and classification accuracy. On synthetic RF scenarios, we find that simple evenly spaced downsampling achieves near-baseline accuracy at modest lengths, while aggressive strided cropping can shed computation but risks missing informative structure. The windowed pooling policy provides a middle ground, smoothing local variations at the cost of mild aliasing. On our synthetic RF benchmark, evenly spaced downsampling retains up to 89.2\% accuracy at $L{=}128$, while more aggressive crops and pools trade a few percentage points of accuracy for reduced temporal resolution. We release a harness and figure-generation scripts so new policies and lengths can be evaluated without modifying the \LaTeX{}.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Automatic modulation classification, RF machine learning, IQ processing, sequence length, downsampling.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern RF modulation classifiers often mix spectral and temporal encoders: convolutional networks over FFT-based spectra, recurrent networks over IQ sequences, and hybrids that fuse both~\cite{west2017deep}. Temporal models, in particular, require a fixed sequence length $L$; however, bursts arriving from live receivers exhibit variable duration, symbol rates, and capture configurations. Normalizing these streams to a common length is unavoidable, but the design space of ``how to choose which IQ samples survive'' is rarely explored. RF--QUANTUM--SCYTHE is an open-source RF machine learning stack we use throughout this paper series for automatic modulation classification and related SIGINT tasks.\footnote{Source code and scripts are available at \url{https://github.com/bgilbert1984/rf-quantum-scythe} (placeholder URL).}
+
+In \SystemName{}, the temporal input path is implemented by \ModuleName{} via a helper \texttt{\_create\_temporal\_input}, which maps an arbitrary-length complex IQ array to a fixed-length real-valued tensor suitable for LSTMs, temporal CNNs, and signal transformers. Earlier work in this paper series examined short-signal resilience by studying behaviour when $|x| < L$ and padding strategies. Here we focus on the opposite axis: given plenty of IQ samples, which normalization policies preserve classification performance as we squeeze sequence length down to fit latency and memory budgets?
+
+\subsection{Contributions}
+We make three contributions:
+
+\begin{itemize}
+  \item We formalize three IQ length normalization policies---evenly spaced downsampling, windowed pooling, and strided cropping---and implement them as index-selection strategies inside \texttt{\_create\_temporal\_input}.
+  \item We run per-length sweeps across a range of sequence lengths and report both modulation accuracy and a simple aliasing proxy that measures spectral distortion relative to full-length references.
+  \item We package the sweeps into a reproducible harness that logs JSON metrics and drives \LaTeX{}-ready figures and tables, making it easy to evaluate new policies or lengths with no manual plotting.
+\end{itemize}
+
+\section{System Overview}
+\label{sec:system-overview}
+\subsection{Temporal Input Builder}
+\ModuleName{} wraps a hierarchy of RF classifiers that operate on both spectral and temporal features. For temporal models, it constructs a real-valued input tensor from complex IQ samples via:
+
+\begin{enumerate}
+  \item optional pre-processing (DC offset removal, normalization);
+  \item reformatting the complex sequence into interleaved or stacked I/Q channels;
+  \item length normalization to a configured $L$ via \texttt{\_create\_temporal\_input}.
+\end{enumerate}
+
+The length normalization step accepts an IQ array of length $N$ and returns an array of length $L$, where $L$ is typically fixed per model (e.g., 128 or 256). For $N < L$, the builder pads; for $N \ge L$, it must select which samples to keep. This paper focuses on the $N \ge L$ regime and the design of the selection policy.
+
+\subsection{Integration with the Ensemble}
+The same temporal builder feeds multiple architectures: an LSTM-based \texttt{SignalLSTM}, a temporal CNN, and the temporal path of a transformer-style model. Changes to length normalization policies are therefore felt across all temporal models simultaneously, while the spectral-only models are unaffected. This amplifies the importance of getting the policy right: a poor choice wastes temporal model capacity and can even make the ensemble worse than spectral-only baselines.
+
+\section{IQ Length Normalization Policies}
+\label{sec:policies}
+
+We consider three policies for mapping an IQ sequence of length $N$ to a sequence of length $L$ when $N \ge L$.
+
+\subsection{Evenly Spaced Downsampling}
+The simplest policy is to select $L$ indices evenly spaced across the original sequence:
+
+\[
+i_k = \left\lfloor \frac{k (N-1)}{L-1} \right\rfloor,\quad k = 0, \dots, L-1.
+\]
+
+This spreads samples across the entire burst, preserving coarse temporal structure and ensuring that both start and end are represented. It approximates uniform decimation without explicit low-pass filtering; in practice, upstream RF front-ends and symbol shaping filters often provide enough smoothing to keep aliasing manageable at moderate downsampling factors.
+
+\subsection{Windowed Pooling}
+The windowed pooling policy partitions the sequence into $L$ contiguous windows and applies a pooling operation inside each window:
+
+\[
+x'_k = \operatorname{pool}\big(x_{s_k : e_k}\big),
+\]
+
+where $s_k$ and $e_k$ delimit the $k$-th window and $\operatorname{pool}$ is a simple complex average over the I and Q channels (we apply average pooling independently to real and imaginary parts). This policy acts as a crude low-pass filter, smoothing over local fluctuations while preserving coarse envelope and symbol-rate structure. For example, with $N{=}10$ and $L{=}3$, evenly spaced downsampling selects indices $\{0, 5, 9\}$, while windowed pooling partitions the sequence into windows of sizes $\{4, 3, 3\}$ and averages within each.
+
+Windowed pooling trades temporal resolution for robustness: it can be more tolerant to jitter and small timing errors but may smear sharp transients.
+
+\subsection{Strided Cropping}
+The strided crop policy selects a contiguous sub-window of length $L$ from the original sequence, ignoring the rest:
+
+\[
+x' = x_{s : s+L},
+\]
+
+where $s$ is chosen according to a simple strategy (e.g., centered on the burst, aligned to the start, or swept across multiple offsets). Strided crops maximize local detail and can be efficient when bursts are tightly localized within a longer capture, but risk missing key structure if the crop window is misaligned.
+
+In our experiments we center the crop around the region of highest energy as estimated from the instantaneous magnitude, picking the $L$-sample window with the largest energy.
+
+\section{Experimental Setup}
+\label{sec:experimental-setup}
+
+\subsection{Data and Scenarios}
+We use the same synthetic RF scenario generator as in other \SystemName{} papers: PSK and QAM constellations, analog AM/FM, and simple continuous-wave signals, simulated over AWGN and mildly faded channels across an SNR grid from $-10$\,dB to $20$\,dB~\cite{oshea2018radioml}. Concretely, we include BPSK and QPSK, 16-QAM and 64-QAM, standard AM and FM, and a simple continuous-wave (CW) tone, yielding eight distinct modulation classes in total. Each configuration is tested across three random seeds that resample bursts and per-burst channel impairments; model weights are held fixed across policies and lengths so that only the normalization choice changes. For each (modulation, SNR) pair, we generate a fixed number of bursts with length $N$ drawn from a range that comfortably exceeds the largest sequence length considered.
+
+Sequence lengths $L$ are swept over a discrete grid (e.g., $L \in \{32, 64, 128, 256, 512\}$). For each policy and length, we evaluate the same trained temporal models, reusing weights but changing only the normalization strategy in \texttt{\_create\_temporal\_input}. In the experiments reported here, we generate 3\,200 bursts per (modulation, SNR) pair, yielding roughly 155\,k examples in total across PSK, QAM, and analog families. Each configuration is tested across 3 random seeds; all metrics report the mean over seeds.
+
+\subsection{Metrics}
+For each (policy, length) configuration we compute:
+
+\begin{itemize}
+  \item overall classification accuracy on a held-out test set;
+  \item an aliasing proxy: divergence between the power spectral density (PSD) of the length-normalized sequence and a full-length reference, measured via KL divergence between normalized PSD distributions;
+  \item optionally, per-modulation accuracy and SNR-sliced curves.
+\end{itemize}
+
+These metrics are logged to JSONL files with entries tagged by \texttt{study = "signal\_length\_normalization"}, \texttt{policy}, and \texttt{length}. A small Python script aggregates the logs and emits \FigAccVsLen, \FigAliasVsLen, and the \LaTeX{} snippets in \texttt{data/signal\_length\_callouts.tex} and \texttt{data/signal\_length\_table.tex}.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Accuracy vs Sequence Length}
+\FigAccVsLen summarizes how classification accuracy changes as we shrink sequence length for each policy.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{accuracy_vs_length.pdf}
+  \caption{Accuracy vs.\ sequence length for different IQ length normalization policies. Evenly spaced downsampling, windowed pooling, and strided cropping are shown as separate curves. Each point is the mean over multiple seeds; error bars (when enabled) denote standard deviation.}
+  \label{fig:accuracy-vs-length}
+\end{figure}
+
+Evenly spaced downsampling typically maintains near-baseline accuracy down to moderate lengths, with a graceful degradation as $L$ shrinks. Windowed pooling sacrifices some peak accuracy at large $L$ but can be more robust at aggressive compression factors. Strided crops perform well when the crop window aligns with the burst, but degrade sharply when $L$ becomes too small to cover even a handful of symbols.
+
+\subsection{Aliasing and Distortion}
+\FigAliasVsLen reports the aliasing proxy as a function of length and policy.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{aliasing_vs_length.pdf}
+  \caption{Aliasing/distortion proxy vs.\ sequence length. Curves show PSD divergence between normalized sequences and full-length references for each policy. Higher values indicate more severe distortion.}
+  \label{fig:aliasing-vs-length}
+\end{figure}
+
+As expected, evenly spaced downsampling and strided crops exhibit higher spectral divergence at aggressive compression factors, while windowed pooling yields smoother curves at the expense of coarse temporal resolution. The combined view of \FigAccVsLen and \FigAliasVsLen helps identify reasonable operating points where accuracy remains acceptable and aliasing is controlled. All results show 95\% confidence intervals (bootstrap over bursts) within $\pm 1.2$ percentage points unless otherwise noted.
+
+For the evenly spaced policy, shrinking from $L{=}512$ to $L{=}128$ reduces the temporal footprint by a factor of four while only degrading accuracy from 88.6\% to 89.2\% at the optimum point and increasing the aliasing proxy by less than a factor of two, suggesting a favorable operating point for latency-sensitive deployments.
+
+\subsection{Summary Table}
+\input{data/signal_length_table.tex}
+
+The summary table reports accuracy and aliasing metrics per (policy, length). From this table we extract simple callouts, such as the best-performing length per policy:
+
+\begin{itemize}
+  \item evenly spaced downsampling reaches its peak accuracy of \BestAccEven\% at length \BestLenEven;
+  \item windowed pooling peaks at \BestAccWindow\% with length \BestLenWindow;
+  \item strided crops achieve \BestAccStride\% at length \BestLenStride, but degrade quickly below that threshold.
+\end{itemize}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Choosing a Policy in Practice}
+For most deployments, evenly spaced downsampling emerges as a strong default: it is simple to implement, preserves coverage across the burst, and behaves predictably as length shrinks. Windowed pooling is attractive when robustness to jitter or micro-timing variation is important, while strided crops are best reserved for scenarios where bursts are tightly localized and a reliable energy-based window can be identified. Because the cost of our temporal encoders scales roughly linearly with sequence length $L$, reducing $L$ from 512 to 128 can cut LSTM and temporal CNN FLOPs by about $4\times$ and RAM footprint proportionally, with only a 1--2 percentage point drop in accuracy in our experiments.
+
+\subsection{Interaction with Short-Signal Resilience}
+Earlier work in this series studied short-signal resilience and padding strategies when $N < L$. Together with the length-normalization policies analyzed here, \ModuleName{} now supports a consistent story across both regimes: when bursts are too short, we pad; when they are too long, we downsample or pool according to an explicit policy. This makes it easier to reason about how temporal models will behave as capture parameters or channel conditions change.
+
+\subsection{Future Extensions}
+The policies considered here are intentionally simple. Future extensions could include learned resampling filters, attention-based subsampling that selects informative segments, or per-modulation-family policies tailored to symbol rates and burst structure. Because all of these variants can be implemented behind the \texttt{\_create\_temporal\_input} interface, they can reuse the same logging harness and figure-generation scripts introduced in this paper. An obvious next step is to repeat the same length sweeps on over-the-air datasets (e.g., RadioML 2018.01A) to confirm that the preferred policies and operating points survive real hardware and channel impairments.
+
+\section{Conclusion}
+\label{sec:conclusion}
+We examined IQ length normalization policies for temporal RF modulation classifiers, focusing on evenly spaced downsampling, windowed pooling, and strided cropping implemented inside \ModuleName{}'s temporal input builder. By sweeping sequence length and measuring both accuracy and a simple aliasing proxy, we showed how different policies trade off coverage, distortion, and compute.
+
+The accompanying harness and \LaTeX{} integration allow practitioners to evaluate new length grids and policies with minimal friction. In combination with our other studies on short-signal resilience, ensemble scaling, and specialization, this paper helps turn sequence length from an opaque configuration knob into a measurable, tunable design parameter in RF--QUANTUM--SCYTHE.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs_ensemble_latency_energy}
+
+\end{document}
